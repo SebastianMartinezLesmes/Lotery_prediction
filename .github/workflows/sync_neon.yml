@@ -19,14 +19,13 @@ concurrency:
 jobs:
   # ════════════════════════════════════════════════════════════════════
   # JOB 1 — Sincronizar la base de datos Neon
-  # Si este job está en verde, Neon quedó actualizada.
   # ════════════════════════════════════════════════════════════════════
   sync:
     name: Actualizar base de datos Neon
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: read          # este job no necesita escribir en el repositorio
+      contents: read
     outputs:
       total_registros: ${{ steps.sync.outputs.total_registros }}
 
@@ -46,16 +45,17 @@ jobs:
 
       - name: Sincronizar Neon
         id: sync
+        shell: bash
         env:
           DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
           FILTRO: ${{ github.event.inputs.filtro_loteria }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
 
-          # tee muestra el log en vivo y lo guarda; PIPESTATUS conserva el
-          # código de salida real de Python (no el de tee).
-          python scripts/sync_check.py 2>&1 | tee /tmp/sync_output.txt
-          EXIT_CODE=${PIPESTATUS[0]}
+          # Ejecutar guardando salida; sin tee para preservar PIPESTATUS sin ambigüedad.
+          python scripts/sync_check.py > /tmp/sync_output.txt 2>&1
+          EXIT_CODE=$?
+          cat /tmp/sync_output.txt
 
           TOTAL=$(grep 'TOTAL_REGISTROS=' /tmp/sync_output.txt | tail -1 | cut -d= -f2 || true)
           echo "total_registros=${TOTAL:-0}" >> "$GITHUB_OUTPUT"
@@ -64,13 +64,14 @@ jobs:
 
       - name: Resumen — éxito
         if: success()
+        shell: bash
         env:
           FILTRO_TXT: ${{ github.event.inputs.filtro_loteria || 'Todas las loterías' }}
           TOTAL: ${{ steps.sync.outputs.total_registros || '0' }}
           TRIGGER: ${{ github.event_name }}
         run: |
           {
-            echo "## ✅ Sincronización Neon — $(date -u '+%Y-%m-%d %H:%M UTC')"
+            echo "## OK Sincronizacion Neon -- $(date -u '+%Y-%m-%d %H:%M UTC')"
             echo ""
             echo "| Campo | Valor |"
             echo "|-------|-------|"
@@ -79,21 +80,22 @@ jobs:
             echo "| Trigger | ${TRIGGER} |"
             echo ""
             if [ -f /tmp/sync_output.txt ]; then
-              echo "### Fechas máximas por lotería"
+              echo "### Fechas maximas por loteria"
               echo '```'
-              grep -E '(ASTRO|Lotería|-----)' /tmp/sync_output.txt || true
+              grep -E '(ASTRO|Loteria|-----)' /tmp/sync_output.txt || true
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Resumen — fallo
         if: failure()
+        shell: bash
         env:
           FILTRO_TXT: ${{ github.event.inputs.filtro_loteria || 'Todas las loterías' }}
           TRIGGER: ${{ github.event_name }}
         run: |
           {
-            echo "## ❌ Sincronización Neon FALLIDA — $(date -u '+%Y-%m-%d %H:%M UTC')"
+            echo "## FALLO Sincronizacion Neon -- $(date -u '+%Y-%m-%d %H:%M UTC')"
             echo ""
             echo "| Campo | Valor |"
             echo "|-------|-------|"
@@ -101,26 +103,25 @@ jobs:
             echo "| Trigger | ${TRIGGER} |"
             echo ""
             echo "### Causas posibles"
-            echo "- **Secret ausente o expirado**: verificar \`NEON_DATABASE_URL\` en Settings → Secrets."
-            echo "- **Sitio superastro.com.co cambió su layout**: el scraper no encontró la tabla esperada."
-            echo "- **Timeout de conexión a Neon**: el servicio tardó más de lo esperado (reintentos agotados)."
-            echo "- **Datos desactualizados**: \`MAX(fecha)\` de alguna lotería es anterior al umbral de frescura."
+            echo "- Secret ausente o expirado: verificar NEON_DATABASE_URL en Settings > Secrets."
+            echo "- Sitio superastro.com.co cambio su layout: el scraper no encontro la tabla esperada."
+            echo "- Timeout de conexion a Neon: el servicio tardo mas de lo esperado (reintentos agotados)."
             echo ""
-            echo "### Últimas 40 líneas del log"
+            echo "### Ultimas 40 lineas del log"
             if [ -f /tmp/sync_output.txt ]; then
               echo '```'
               tail -40 /tmp/sync_output.txt
               echo '```'
             else
-              echo "_No se generó output — el fallo ocurrió antes de que el script arrancara._"
+              echo "No se genero output -- el fallo ocurrio antes de que el script arrancara."
             fi
             echo ""
-            echo "> Ejecuta el workflow manualmente con \`workflow_dispatch\` después de corregir el problema."
+            echo "Ejecuta el workflow manualmente con workflow_dispatch despues de corregir el problema."
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ════════════════════════════════════════════════════════════════════
   # JOB 2 — Propagar master → dev y me
-  # Está separado a propósito: si falla, el resumen NO culpa a Neon.
+  # Solo corre si el job sync terminó correctamente.
   # ════════════════════════════════════════════════════════════════════
   propagate:
     name: Propagar master a dev y me
@@ -135,15 +136,13 @@ jobs:
       - name: Checkout con historial completo
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0    # necesario para encontrar el ancestro común en los merges
-          # Con GITHUB_TOKEN no se pueden empujar cambios que modifiquen
-          # .github/workflows/. Si defines el secret GH_PAT (PAT con permisos
-          # "contents: write" y "workflow"), se usa en su lugar.
+          fetch-depth: 0
           token: ${{ secrets.GH_PAT || github.token }}
 
       - name: Fusionar master en dev y me
+        shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
 
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -154,58 +153,57 @@ jobs:
           RESULTADO=""
 
           for RAMA in dev me; do
-            # 1) La rama debe existir en el remoto
+            # La rama debe existir en el remoto
             if ! git ls-remote --exit-code --heads origin "$RAMA" > /dev/null 2>&1; then
-              RESULTADO+="| \`$RAMA\` | ⚪ no existe en el remoto, omitida |"$'\n'
+              RESULTADO+="| \`$RAMA\` | omitida (no existe en remoto) |"$'\n'
               continue
             fi
 
-            # 2) Si ya contiene a master, no hay nada que hacer
+            # Si ya contiene a master, no hay nada que hacer
             if git merge-base --is-ancestor origin/master "origin/$RAMA"; then
-              RESULTADO+="| \`$RAMA\` | ✅ ya estaba al día |"$'\n'
+              RESULTADO+="| \`$RAMA\` | ya estaba al dia |"$'\n'
               continue
             fi
 
             git checkout -B "$RAMA" "origin/$RAMA"
 
-            # 3) Fast-forward si es posible; si no, merge normal
-            if git merge origin/master --ff-only --no-edit; then
+            # Fast-forward si es posible; si no, merge normal
+            if git merge origin/master --ff-only --no-edit 2>/dev/null; then
               :
             elif git merge origin/master --no-edit -m "chore: sync $RAMA with master [skip ci]"; then
               :
             else
               git merge --abort 2>/dev/null || true
               FALLOS+=("$RAMA (conflicto de merge)")
-              RESULTADO+="| \`$RAMA\` | ❌ conflicto de merge |"$'\n'
+              RESULTADO+="| \`$RAMA\` | FALLO conflicto de merge |"$'\n'
               continue
             fi
 
-            # 4) Push
             if git push origin "$RAMA"; then
-              RESULTADO+="| \`$RAMA\` | ✅ actualizada |"$'\n'
+              RESULTADO+="| \`$RAMA\` | actualizada |"$'\n'
             else
               FALLOS+=("$RAMA (push rechazado)")
-              RESULTADO+="| \`$RAMA\` | ❌ push rechazado |"$'\n'
+              RESULTADO+="| \`$RAMA\` | FALLO push rechazado |"$'\n'
             fi
           done
 
           {
-            echo "## Propagación de ramas — $(date -u '+%Y-%m-%d %H:%M UTC')"
+            echo "## Propagacion de ramas -- $(date -u '+%Y-%m-%d %H:%M UTC')"
             echo ""
             echo "| Rama | Resultado |"
             echo "|------|-----------|"
             printf "%s" "$RESULTADO"
             if [ ${#FALLOS[@]} -gt 0 ]; then
               echo ""
-              echo "### Cómo resolver"
-              echo "- **Push rechazado**: suele ser branch protection, o que el merge modifica \`.github/workflows/\` y el \`GITHUB_TOKEN\` no tiene permiso. Define el secret \`GH_PAT\`."
-              echo "- **Conflicto de merge**: hacer el merge de \`master\` manualmente en esa rama."
+              echo "### Como resolver"
+              echo "- Push rechazado: define el secret GH_PAT (PAT con permisos contents:write y workflow)."
+              echo "- Conflicto de merge: hacer el merge de master manualmente en esa rama."
               echo ""
-              echo "> La base de datos Neon **sí** se actualizó: el job de sincronización terminó correctamente."
+              echo "NOTA: La base de datos Neon si se actualizo correctamente."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ ${#FALLOS[@]} -gt 0 ]; then
-            echo "::error::Falló la propagación en: ${FALLOS[*]}"
+            echo "Fallo la propagacion en: ${FALLOS[*]}" >&2
             exit 1
           fi
